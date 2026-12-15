@@ -186,6 +186,20 @@ def merge_protocol(tables, race_key, number, protocol):
         )
 
 
+def merge_event(events, event_id, race):
+    key = (event_id,)
+    _, title, season, dates, place = events.get(key, (event_id, None, None, None, None))
+    new_date = race.get("event_date")
+    if new_date:
+        all_dates = set(dates.split(", ")) if dates else set()
+        all_dates.add(new_date)
+        dates = ", ".join(sorted(all_dates))
+    events[key] = (
+        event_id, race.get("event_title") or title, season, dates,
+        race.get("event_place") or place,
+    )
+
+
 def export_races(path, races, *, live=False, discovery_note=None):
     path = Path(path)
     tables = read_rows(path)
@@ -201,7 +215,7 @@ def export_races(path, races, *, live=False, discovery_note=None):
         if key in seen:
             continue
         seen.add(key)
-        tables["Соревнования"].setdefault((event_id,), (event_id, None, None, None, None))
+        merge_event(tables["Соревнования"], event_id, race)
         tables["Гонки"].setdefault(
             key, (*key, None, None, None, race["url"], "Неизвестно")
         )
