@@ -1,11 +1,75 @@
 """Direct requests to the public biathlon results service."""
 
 import json
-from urllib.parse import urlencode
+import re
+from html.parser import HTMLParser
+from urllib.error import URLError
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 
-BASE_URL = "https://biathlon-results.ru/Race/"
+HOME_URL = "https://biathlon-results.ru/"
+BASE_URL = urljoin(HOME_URL, "Race/")
+SPLIT_LIST = re.compile(r"\bconst\s+splitList\s*=\s*")
+
+
+class RaceLinks(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.urls = {}
+
+    def handle_starttag(self, tag, attrs):
+        href = dict(attrs).get("href")
+        if tag != "a" or not href:
+            return
+        url = urljoin(HOME_URL, href)
+        parts = urlsplit(url)
+        if (parts.scheme, parts.netloc, parts.path.rstrip("/").lower()) != (
+            "https", "biathlon-results.ru", "/race"
+        ):
+            return
+        query = parse_qs(parts.query)
+        if "eventId" in query and "raceId" in query:
+            key = (query["eventId"][0], query["raceId"][0])
+            self.urls.setdefault(key, url)
+
+
+def _read_page(url):
+    with urlopen(url, timeout=20) as response:
+        return response.read().decode(response.headers.get_content_charset() or "utf-8")
+
+
+def discover_race_urls():
+    parser = RaceLinks()
+    parser.feed(_read_page(HOME_URL))
+    parser.close()
+    if not parser.urls:
+        raise ValueError("На главной странице не найдены ссылки на гонки")
+    return list(parser.urls.values())
+
+
+def discover_points(url):
+    page = _read_page(url)
+    match = SPLIT_LIST.search(page)
+    if not match:
+        raise ValueError("На странице гонки отсутствует splitList")
+    points, _ = json.JSONDecoder().raw_decode(page, match.end())
+    if not isinstance(points, list) or not points or any(
+        not isinstance(point, dict) or type(point.get("RankingNr")) is not int
+        for point in points
+    ):
+        raise ValueError("Некорректный список контрольных точек")
+    return points
+
+
+def discover_races():
+    for url in discover_race_urls():
+        try:
+            points = discover_points(url)
+        except (URLError, TimeoutError, ValueError) as error:
+            yield {"url": url, "points": [], "discovery_error": str(error)}
+        else:
+            yield {"url": url, "points": points}
 
 
 def _request(endpoint, event_id, race_id, ranking_number):

@@ -1,8 +1,9 @@
-"""Export races with known identifiers and control points to a cumulative workbook."""
+"""Export biathlon results to a cumulative Excel workbook."""
 
 import argparse
 import json
 import os
+import sys
 import tempfile
 from pathlib import Path
 from urllib.error import URLError
@@ -106,7 +107,7 @@ def merge_protocol(tables, race_key, number, protocol):
         )
 
 
-def export_races(path, races, *, live=False):
+def export_races(path, races, *, live=False, discovery_note=None):
     path = Path(path)
     tables = read_rows(path)
     summary = tables["Сводка загрузки"]
@@ -130,6 +131,8 @@ def export_races(path, races, *, live=False):
         else:
             protocols = ((int(n), data, None) for n, data in race["protocols"].items())
         errors = []
+        if race.get("discovery_error"):
+            errors.append(f"Контрольные точки: {race['discovery_error']}")
         processed = 0
         for number, protocol, error in protocols:
             if error is not None:
@@ -147,19 +150,32 @@ def export_races(path, races, *, live=False):
         if errors:
             status = "Частично" if processed else "Ошибка"
         summary[key] = (*key, status, "\n".join(errors) or None)
-    summary[(None, None)] = (
-        None, None, "Итого",
-        f"Обнаружено гонок: {len(seen)}. Обработано гонок: {processed_races}.",
-    )
+    totals = f"Обнаружено гонок: {len(seen)}. Обработано гонок: {processed_races}."
+    if discovery_note:
+        totals += f" {discovery_note}"
+    summary[(None, None)] = (None, None, "Итого", totals)
     write_rows(path, tables)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("manifest", type=Path, help="JSON с гонками и точками")
-    parser.add_argument("workbook", type=Path, help="Путь к книге Excel")
+    parser.add_argument("manifest", nargs="?", type=Path, help="JSON с гонками и точками")
+    parser.add_argument("workbook", nargs="?", type=Path, help="Путь к книге Excel")
     parser.add_argument("--live", action="store_true", help="Получить протоколы с сайта")
     args = parser.parse_args()
+    if args.manifest is None:
+        application = Path(sys.executable if getattr(sys, "frozen", False) else __file__)
+        workbook = application.resolve().with_name("biathlon-results.xlsx")
+        try:
+            export_races(
+                workbook, source.discover_races(), live=True,
+                discovery_note="Обследована главная страница. Доступ к архиву не подтверждён.",
+            )
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"Ошибка выгрузки: {error}\n")
+        return
+    if args.workbook is None:
+        parser.error("Для выгрузки из JSON укажите путь к книге Excel")
     with args.manifest.open(encoding="utf-8") as manifest:
         export_races(args.workbook, json.load(manifest), live=args.live)
 
