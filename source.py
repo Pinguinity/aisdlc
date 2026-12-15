@@ -14,6 +14,7 @@ BASE_URL = urljoin(HOME_URL, "Race/")
 SPLIT_LIST = re.compile(r"\bconst\s+splitList\s*=\s*")
 RACE_DATE = re.compile(r"\b(\d{2})\.(\d{2})\.(\d{4})\b")
 CITY = re.compile(r"(?:^|[.,]\s*)г\.\s+([^,]+)$", re.IGNORECASE)
+MOSCOW_CLOCK = re.compile(r"(\d{1,2}:\d{2})\s*\(МСК\)", re.IGNORECASE)
 
 
 class RaceLinks(HTMLParser):
@@ -31,8 +32,9 @@ class RaceLinks(HTMLParser):
         if tag == "div" and "dropdown__item" in classes:
             self.event_title = None
         if ((tag == "h2" and "headline-2" in classes)
-                or (tag == "li" and self.race is not None and "col-1" in classes)):
+                or (tag == "li" and self.race is not None and {"col-1", "col-9"}.intersection(classes))):
             self.text_tag = tag
+            self.race_title = "col-9" in classes
             self.chunks = []
         href = attrs.get("href")
         if tag != "a" or not href:
@@ -66,12 +68,20 @@ class RaceLinks(HTMLParser):
         self.text_tag = None
         if tag == "h2":
             self.event_title = content or None
+        elif self.race is not None and self.race_title:
+            self.race["race_title"] = content
         elif self.race is not None and (match := RACE_DATE.search(content)):
             day, month, year = map(int, match.groups())
             try:
                 self.race["event_date"] = date(year, month, day).isoformat()
             except ValueError:
                 pass
+            if MOSCOW_CLOCK.search(content):
+                # The catalog gives the local clock before the explicitly labeled Moscow clock.
+                clocks = re.findall(r"\b(\d{1,2}):(\d{2})\b", content)
+                if len(clocks) >= 2:
+                    local, moscow = (int(h) * 60 + int(m) for h, m in (clocks[0], clocks[-1]))
+                    self.race["utc_offset_minutes"] = (local - moscow + 720) % 1440 - 720 + 180
 
 
 def _read_page(url):
