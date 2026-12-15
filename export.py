@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from collections import defaultdict
@@ -450,10 +451,31 @@ def export_races(path, races, *, live=False, discovery_note=None):
 
 
 def export_current_races(workbook):
+    if sys.platform == "darwin" and getattr(sys, "frozen", False):
+        workbook.parent.mkdir(parents=True, exist_ok=True)
     return export_races(
         workbook, source.discover_races(), live=True,
         discovery_note="Обследована главная страница. Доступ к архиву не подтверждён.",
     )
+
+
+def default_workbook():
+    if getattr(sys, "frozen", False):
+        if sys.platform == "darwin":
+            return Path.home() / "Documents" / "biathlon-results.xlsx"
+        application = Path(sys.executable)
+    else:
+        application = Path(__file__)
+    return application.resolve().with_name("biathlon-results.xlsx")
+
+
+def open_workbook_file(workbook):
+    if sys.platform == "darwin":
+        result = subprocess.run(["/usr/bin/open", str(workbook)], capture_output=True, text=True)
+        if result.returncode:
+            raise OSError(result.stderr.strip() or "macOS не смогла открыть книгу")
+    else:
+        os.startfile(workbook)
 
 
 def athlete_results(tables, query):
@@ -558,7 +580,7 @@ def show_export_window(workbook):
 
     def open_workbook():
         try:
-            os.startfile(workbook)
+            open_workbook_file(workbook)
         except OSError as error:
             messagebox.showerror("Не удалось открыть книгу", str(error), parent=window)
 
@@ -613,9 +635,8 @@ def main():
     parser.add_argument("--live", action="store_true", help="Получить протоколы с сайта")
     args = parser.parse_args()
     if args.manifest is None:
-        application = Path(sys.executable if getattr(sys, "frozen", False) else __file__)
-        workbook = application.resolve().with_name("biathlon-results.xlsx")
-        if getattr(sys, "frozen", False) and len(sys.argv) == 1 and sys.platform == "win32":
+        workbook = default_workbook()
+        if getattr(sys, "frozen", False) and len(sys.argv) == 1 and sys.platform in ("win32", "darwin"):
             show_export_window(workbook)
             return
         try:
