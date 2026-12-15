@@ -5,6 +5,8 @@ import json
 import os
 import sys
 import tempfile
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
@@ -56,6 +58,7 @@ def write_rows(path, tables):
                 if isinstance(cell.value, str):
                     cell.data_type = "s"
         sheet.auto_filter.ref = sheet.dimensions
+    write_race_summary(book, tables)
     fd, temporary = tempfile.mkstemp(suffix=".xlsx", dir=path.parent)
     os.close(fd)
     try:
@@ -63,6 +66,82 @@ def write_rows(path, tables):
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def write_race_summary(book, tables):
+    sheet = book.create_sheet("Протоколы гонок")
+    participants = tables["Участники"]
+    races = tables["Гонки"]
+    marks_by_participant = defaultdict(dict)
+    points = set()
+    for mark in tables["Отметки"].values():
+        event_id, race_id, bib, number, title, time, place, gap, shooting = mark
+        point = (number, title or f"Точка {number}")
+        points.add(point)
+        marks_by_participant[event_id, race_id, bib][point] = (time, shooting, place, gap)
+    ordered = sorted(points)
+    headers = ["Гонка", "Номер", "Участник или команда"]
+    for _, title in ordered:
+        headers.extend(f"{title} — {field}" for field in ("Время", "Штрафы", "Место", "Отставание"))
+    sheet.append(headers)
+    for key, participant in participants.items():
+        race = races[key[:2]]
+        race_label = f"{race[2] or race[1]} ({race[0]})"
+        row = [race_label, key[2], participant[3] or participant[4]]
+        for point in ordered:
+            row.extend(marks_by_participant[key].get(point, (None,) * 4))
+        sheet.append(row)
+        for cell in sheet[sheet.max_row]:
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
+    sheet.freeze_panes = "D2"
+    sheet.auto_filter.ref = sheet.dimensions
+    for cells in sheet.iter_cols(min_row=1, max_row=1):
+        cell = cells[0]
+        sheet.column_dimensions[cell.column_letter].width = min(48, max(14, len(cell.value) + 2))
+    sheet.column_dimensions["A"].width = 55
+    sheet.column_dimensions["C"].width = 28
+
+
+def completion_status(protocols, now):
+    starts = {}
+    for row in protocols.get(1, {}).get("SplitResults", []):
+        value = row.get("StartTime")
+        if not isinstance(value, str):
+            continue
+        try:
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if stamp.tzinfo is not None and stamp <= now:
+            starts[row["Bib"]] = stamp
+
+    passages = []
+    missing_passage = False
+    for number, protocol in protocols.items():
+        if number in (1, 998, 999):
+            continue
+        for row in protocol["SplitResults"]:
+            score = row.get("Score")
+            try:
+                start = starts[row["Bib"]]
+                parts = score.split(":") if isinstance(score, str) else []
+                if len(parts) not in (2, 3):
+                    raise ValueError("Invalid elapsed time")
+                minutes, seconds = int(parts[-2]), float(parts[-1])
+                hours = int(parts[0]) if len(parts) == 3 else 0
+                if not (hours >= 0 and minutes >= 0 and 0 <= seconds < 60):
+                    raise ValueError("Invalid elapsed time")
+                passages.append(start + timedelta(
+                    hours=hours, minutes=minutes, seconds=seconds,
+                ))
+            except (KeyError, ValueError, OverflowError):
+                missing_passage |= bool(row.get("Rank") or score)
+    if not passages or max(passages) > now:
+        return None
+    if now - max(passages) < timedelta(minutes=30):
+        return "Не завершена"
+    return None if missing_passage else "Завершена"
 
 
 def load_protocols(event_id, race_id, points):
@@ -134,6 +213,7 @@ def export_races(path, races, *, live=False, discovery_note=None):
         if race.get("discovery_error"):
             errors.append(f"Контрольные точки: {race['discovery_error']}")
         processed = 0
+        loaded_protocols = {}
         for number, protocol, error in protocols:
             if error is not None:
                 errors.append(f"{number}: {error}")
@@ -145,6 +225,12 @@ def export_races(path, races, *, live=False, discovery_note=None):
                     errors.append(f"{number}: {error}")
                     continue
                 processed += 1
+                loaded_protocols[number] = protocol
+        if not errors:
+            completion = completion_status(loaded_protocols, datetime.now(timezone.utc))
+            if completion:
+                row = tables["Гонки"][key]
+                tables["Гонки"][key] = (*row[:-1], completion)
         processed_races += bool(processed)
         status = "Обработана"
         if errors:
