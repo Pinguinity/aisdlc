@@ -1,7 +1,6 @@
 """Export biathlon results to a cumulative Excel workbook."""
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -17,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font
+from openpyxl.utils import get_column_letter
 
 import source
 
@@ -32,12 +32,14 @@ SHEETS = {
     "Отметки": (4, ("ID соревнования", "ID гонки", "Номер", "ID точки",
                    "Точка", "Время", "Место", "Отставание", "Стрельба")),
     "Сводка загрузки": (2, ("ID соревнования", "ID гонки", "Выгрузка", "Подробности")),
-    "Наблюдения": (2, ("ID соревнования", "ID гонки", "Контрольная сумма", "Начало наблюдения")),
+    "Время отметок": (2, ("ID соревнования", "ID гонки", "Последняя отметка", "Основание")),
 }
 OLD_PARTICIPANTS = (*SHEETS["Участники"][1][:4], "Регион или команда", "Код",
                     "Участник 1", "Участник 2", "Участник 3", "Участник 4")
 ELAPSED = re.compile(r"(?:(\d+):)?(\d+):([0-5]\d)(\.\d+)?")
 CLOCK = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d")
+SCHEDULED_START = "Старт (по расписанию)"
+PASSAGE_BASIS = "Время последней известной отметки"
 
 
 def duration(value):
@@ -67,7 +69,11 @@ def start_clock(value):
 def normalize_mark(row):
     number, raw_time, place, gap = row[3], row[5], row[6], row[7]
     formatted_time = start_clock(raw_time) if number == 1 else duration(raw_time)
-    formatted_gap = duration(gap.removeprefix("+").strip()) if isinstance(gap, str) else None
+    raw_gap = str(gap).strip().removeprefix("+").strip().replace(",", ".") if gap is not None else ""
+    formatted_gap = duration(raw_gap)
+    if not formatted_gap and (seconds := re.fullmatch(r"(\d+)(\.\d+)?", raw_gap)):
+        minutes, remainder = divmod(int(seconds[1]), 60)
+        formatted_gap = f"{minutes:02d}:{remainder:02d}{seconds[2] or '.0'}"
     if formatted_gap:
         formatted_gap = "+" + formatted_gap
     elif number != 1 and str(place) == "1" and gap in (None, "", 0):
@@ -84,7 +90,7 @@ def read_rows(path):
     book = load_workbook(path, read_only=True)
     try:
         for name, (key_length, headers) in SHEETS.items():
-            if name in ("Команды эстафет", "Наблюдения") and name not in book:
+            if name in ("Команды эстафет", "Время отметок") and name not in book:
                 continue
             rows = book[name].values
             actual_headers = next(rows, ())
@@ -107,7 +113,13 @@ def read_rows(path):
             tables[name] = {row[:key_length]: row for row in rows}
     finally:
         book.close()
-    tables["Отметки"] = {key: normalize_mark(row) for key, row in tables["Отметки"].items()}
+    tables["Отметки"] = {
+        key: normalize_mark(row) for key, row in tables["Отметки"].items()
+        if key[3] not in (998, 999)
+    }
+    for key, row in tables["Гонки"].items():
+        if row[-1] == "Оценка: протокол не изменился за 30 минут":
+            tables["Гонки"][key] = (*row[:-2], "Неизвестно", "Нет времени прохождения")
     return tables
 
 
@@ -139,8 +151,12 @@ def write_rows(path, tables):
         for row in tables[name].values():
             sheet.append(row)
         format_sheet(sheet)
-        if name == "Наблюдения":
+        if name == "Время отметок":
             sheet.sheet_state = "hidden"
+        if name == "Гонки":
+            for index in (3, 4):
+                if not any(row[index] for row in tables[name].values()):
+                    sheet.column_dimensions[get_column_letter(index + 1)].hidden = True
     write_race_summary(book, tables)
     write_finish_sheets(book, tables)
     fd, temporary = tempfile.mkstemp(suffix=".xlsx", dir=path.parent)
@@ -160,7 +176,11 @@ def write_race_summary(book, tables):
     points = set()
     for mark in tables["Отметки"].values():
         event_id, race_id, bib, number, title, time, place, gap, shooting = mark
-        point = (number, title or f"Точка {number}")
+        if number == 1 and not time:
+            continue
+        point = (number, "Старт" if number == 1 else title or f"Точка {number}")
+        if number == 1 and title == SCHEDULED_START:
+            time += " (по расписанию)"
         points.add(point)
         marks_by_participant[event_id, race_id, bib][point] = (time, shooting, place, gap)
     ordered = sorted(points)
@@ -205,77 +225,130 @@ def write_finish_sheets(book, tables):
         format_sheet(sheet)
 
 
-def merge_standings_finish(tables, race_key, standings, points):
-    finish_numbers = [
-        point["RankingNr"] for point in points
-        if (point.get("ProgressTitle") or "").casefold().strip() == "финиш"
-    ]
-    if not finish_numbers:
-        return
-    number = finish_numbers[-1]
-    for row in standings["SplitResults"]:
-        key = (*race_key, row["Bib"], number)
-        old = tables["Отметки"].get(key)
-        if old and old[5] and old[6]:
-            continue
-        result = next(
-            (value for value in row.values()
-             if isinstance(value, dict) and (value.get("Name") or "").casefold().strip() == "финиш"),
-            None,
-        )
-        if result:
-            tables["Отметки"][key] = normalize_mark((
-                *key, "Финиш", result.get("Score") or result.get("Result"),
-                result.get("Rank") or row.get("Rank"), result.get("Diff"),
-                row.get("Shooting"),
-            ))
+def point_label(value):
+    title = value.casefold()
+    if title.strip() == "финиш":
+        return "финиш"
+    if "перед" not in title and (shoot := re.search(r"(\d+).*(рубеж|трельб)", title)):
+        return f"рубеж {shoot[1]}"
+    return re.sub(r"\W+", "", title)
 
 
-def completion_status(protocols, now, race=None):
-    race = race or {}
-    day, offset = race.get("event_date"), race.get("utc_offset_minutes")
-    starts = {}
-    for row in protocols.get(1, {}).get("SplitResults", []):
-        value = row.get("StartTime")
-        try:
-            if start_clock(value) and CLOCK.fullmatch(value.strip()) and day and offset is not None:
-                stamp = datetime.combine(date.fromisoformat(day), time.fromisoformat(value.strip()),
-                                         timezone(timedelta(minutes=offset)))
-            elif isinstance(value, str):
-                stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            else:
-                continue
-        except ValueError:
-            continue
-        if stamp.tzinfo is not None and stamp <= now:
-            starts[row["Bib"]] = stamp
-
-    passages = []
-    missing_passage = False
-    for number, protocol in protocols.items():
+def merge_standings_points(tables, race_key, standings, points):
+    by_label = defaultdict(set)
+    point_titles = {}
+    for point in points:
+        number = point["RankingNr"]
         if number in (1, 998, 999):
             continue
-        for row in protocol["SplitResults"]:
-            score = row.get("Score")
-            try:
-                start = starts[row["Bib"]]
-                parts = score.split(":") if isinstance(score, str) else []
-                if len(parts) not in (2, 3):
-                    raise ValueError("Invalid elapsed time")
-                minutes, seconds = int(parts[-2]), float(parts[-1])
-                hours = int(parts[0]) if len(parts) == 3 else 0
-                if not (hours >= 0 and minutes >= 0 and 0 <= seconds < 60):
-                    raise ValueError("Invalid elapsed time")
-                passages.append(start + timedelta(
-                    hours=hours, minutes=minutes, seconds=seconds,
-                ))
-            except (KeyError, ValueError, OverflowError):
-                missing_passage |= bool(row.get("Rank") or score)
-    if not passages or max(passages) > now:
+        point_titles[number] = point.get("ProgressTitle") or point.get("ShortTitle")
+        for title in (point.get("ProgressTitle"), point.get("ShortTitle")):
+            if title:
+                by_label[point_label(title)].add(number)
+    for row in standings["SplitResults"]:
+        for field, result in row.items():
+            if not field.startswith("Intermediate") or not isinstance(result, dict) or not result.get("Name"):
+                continue
+            numbers = by_label.get(point_label(result["Name"]), ())
+            if len(numbers) != 1:
+                continue
+            number, = numbers
+            key = (*race_key, row["Bib"], number)
+            fallback = normalize_mark((
+                *key, point_titles[number], result.get("Score") or result.get("Result"),
+                result.get("Rank"), result.get("Diff"),
+                row.get("Shooting") if point_label(result["Name"]) == "финиш" else None,
+            ))
+            if not fallback[5]:
+                continue
+            old = tables["Отметки"].get(key)
+            if old:
+                fallback = (*old[:5], old[5] or fallback[5], old[6] or fallback[6],
+                            fallback[7] if old[7] == "—" else old[7], old[8] or fallback[8])
+            tables["Отметки"][key] = fallback
+
+
+def scheduled_starts(rows, race, race_id):
+    title = f"{race.get('race_title') or ''} {race_id}".casefold()
+    if not rows:
+        return {}
+    if "масс-старт" in title or "масс старт" in title or "massstart" in title or "эстафет" in title:
+        clock = race.get("scheduled_start")
+        return {row["Bib"]: clock for row in rows if clock}
+    if "пасьют" in title or "преследован" in title or "pursuit" in title:
+        return {}
+    if "суперспринт" in title or "supersprint" in title:
+        if "квалификац" not in title and "qualification" not in title:
+            return {}
+        step = 15
+    elif any(word in title for word in ("спринт", "btsprint", "индивидуальн", "individual")):
+        step = 30
+    else:
+        return {}
+    try:
+        bibs = [int(row["Bib"]) for row in rows]
+    except (TypeError, ValueError):
+        return {}
+    if sorted(bibs) != list(range(min(bibs), max(bibs) + 1)):
+        return {}
+    anchors = []
+    for bib, row in zip(bibs, rows):
+        clock = start_clock(row.get("StartTime")) or start_clock(row.get("Score"))
+        if clock:
+            start = time.fromisoformat(clock)
+            anchors.append(start.hour * 3600 + start.minute * 60 + start.second - bib * step)
+    if len(anchors) < 2 or len(set(anchors)) != 1:
+        return {}
+    offsets = [anchors[0] + bib * step for bib in bibs]
+    if not all(0 <= value < 86400 for value in offsets):
+        return {}
+    return {
+        row["Bib"]: str(timedelta(seconds=value)).zfill(8)
+        for row, value in zip(rows, offsets)
+        if str(row.get("Score") or "").casefold().strip() in ("старт.", "старт")
+    }
+
+
+def clock_stamp(value, day, offset):
+    if not isinstance(value, str):
         return None
-    if now - max(passages) < timedelta(minutes=30):
-        return "Не завершена"
-    return None if missing_passage else "Завершена"
+    try:
+        if CLOCK.fullmatch(value.strip()) and day and offset is not None:
+            return datetime.combine(date.fromisoformat(day), time.fromisoformat(value.strip()),
+                                    timezone(timedelta(minutes=offset)))
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return stamp if stamp.tzinfo is not None else None
+    except ValueError:
+        return None
+
+
+def latest_passage(rows, marks, race, now):
+    day, offset = race.get("event_date"), race.get("utc_offset_minutes")
+    starts = {}
+    for row in rows:
+        stamp = clock_stamp(row.get("StartTime"), day, offset) or clock_stamp(row.get("Score"), day, offset)
+        if stamp is not None and stamp <= now:
+            starts[row["Bib"]] = (stamp, False)
+    for row in marks:
+        if row[3] == 1 and row[4] == SCHEDULED_START and row[2] not in starts:
+            stamp = clock_stamp(row[5], day, offset)
+            if stamp is not None and stamp <= now:
+                starts[row[2]] = (stamp, True)
+    passages = []
+    for row in marks:
+        bib, number, elapsed = row[2], row[3], row[5]
+        if number in (1, 998, 999) or bib not in starts or elapsed is None:
+            continue
+        parts = elapsed.split(":")
+        seconds = float(parts[-1]) + int(parts[-2]) * 60 + (int(parts[0]) * 3600 if len(parts) == 3 else 0)
+        start, estimated = starts[bib]
+        try:
+            passage = start + timedelta(seconds=seconds)
+        except OverflowError:
+            continue
+        if passage <= now:
+            passages.append((passage, estimated))
+    return max(passages, key=lambda item: (item[0], not item[1]), default=(None, False))
 
 
 def load_protocols(event_id, race_id, points):
@@ -311,54 +384,60 @@ def merge_participant(tables, key, row, relay):
     participants[key] = (*key, *(new or old for new, old in zip(fields, previous[3:])))
 
 
-def merge_protocol(tables, race_key, number, protocol, relay=False):
+def merge_protocol(tables, race_key, number, protocol, relay=False, schedule=None):
     rows = protocol["SplitResults"]
     if any(not isinstance(row, dict) or row.get("Bib") is None for row in rows):
         raise ValueError("В строке протокола отсутствует стартовый номер")
     for row in rows:
         participant_key = (*race_key, row["Bib"])
         merge_participant(tables, participant_key, row, relay)
+        if number == 998:
+            continue
         mark_key = (*participant_key, number)
         title = protocol.get("ProgressTitle")
         value = (start_clock(row.get("StartTime")) or start_clock(row.get("Score"))
                  if number == 1 else row.get("Score"))
+        if number == 1 and not value and schedule and row["Bib"] in schedule:
+            value = schedule[row["Bib"]]
+            title = SCHEDULED_START
         mark = normalize_mark((*mark_key, title, value, row.get("Rank"),
                                row.get("Diff"), row.get("ShootString") or row.get("Shooting")))
         previous = tables["Отметки"].get(mark_key)
-        if previous and number == 1 and mark[5] is None:
-            mark = (*mark[:5], previous[5], *mark[6:])
+        if previous and mark[5] is None:
+            title = previous[4] if number == 1 else mark[4] or previous[4]
+            mark = (*mark[:4], title, previous[5], mark[6] or previous[6],
+                    previous[7] if mark[7] == "—" else mark[7], mark[8] or previous[8])
+        if number == 1 and previous and previous[5] and previous[4] != SCHEDULED_START and title == SCHEDULED_START:
+            mark = previous
         tables["Отметки"][mark_key] = mark
 
 
 def update_completion(tables, key, protocols, race, now, errors):
-    observations = tables["Наблюдения"]
-    if errors:
-        observations.pop(key, None)
+    starts = protocols.get(1, {}).get("SplitResults", [])
+    marks = [row for mark_key, row in tables["Отметки"].items() if mark_key[:2] == key]
+    latest, estimated = latest_passage(starts, marks, race, now)
+    known = tables["Время отметок"]
+    saved = known.get(key)
+    passage_basis = f"{PASSAGE_BASIS} (старт по расписанию)" if estimated else PASSAGE_BASIS
+    if saved:
+        stamp = clock_stamp(saved[2], None, None)
+        if stamp is not None and stamp <= now and (latest is None or stamp > latest):
+            latest = stamp
+            passage_basis = saved[3]
+    old = tables["Гонки"][key]
+    if latest is not None:
+        timestamp = latest.isoformat()
+        known[key] = (*key, timestamp, passage_basis)
+        status = "Завершена" if now - latest >= timedelta(minutes=30) else "Не завершена"
+        basis = f"{passage_basis}: {timestamp}"
+    elif old[-1] == "Фактическое время прохождения":
         return
-    status = completion_status(protocols, now, race)
-    basis = "Фактическое время прохождения"
-    expected = {point["RankingNr"] for point in race.get("points", [])}
-    passages = [
-        (number, str(row["Bib"]), row.get("Score"), row.get("Rank"),
-         row.get("Diff"), row.get("ShootString"))
-        for number, protocol in sorted(protocols.items()) if number not in (1, 998, 999)
-        for row in sorted(protocol["SplitResults"], key=lambda item: str(item["Bib"]))
-        if duration(row.get("Score"))
-    ]
-    if status is None and passages and expected and expected.issubset(protocols):
-        fingerprint = hashlib.sha256(json.dumps(passages, ensure_ascii=False).encode()).hexdigest()
-        previous = observations.get(key)
-        if previous and previous[2] == fingerprint:
-            observed = datetime.fromisoformat(previous[3])
-        else:
-            observed = now
-            observations[key] = (*key, fingerprint, now.isoformat())
-        if now - observed >= timedelta(minutes=30):
-            status, basis = "Завершена", "Оценка: протокол не изменился за 30 минут"
-        elif tables["Гонки"][key][-1] == "Оценка: протокол не изменился за 30 минут":
-            status, basis = "Неизвестно", None
-    if status is not None:
-        tables["Гонки"][key] = (*tables["Гонки"][key][:-2], status, basis)
+    else:
+        status = "Неизвестно"
+        basis = ("Ошибка загрузки протокола" if errors else "Нет времени прохождения"
+                 if any(row[3] not in (1, 998, 999) and row[5] for row in marks)
+                 else "Нет пройденных отметок")
+    tables["Гонки"][key] = (*old[:-2], status, basis)
 
 
 def merge_event(events, event_id, race):
@@ -427,14 +506,17 @@ def export_races(path, races, *, live=False, discovery_note=None):
                 continue
             if number != 999:
                 try:
-                    merge_protocol(tables, key, number, protocol, relay)
+                    schedule = (scheduled_starts(protocol["SplitResults"], race, race_id)
+                                if number == 1 and all(isinstance(row, dict) and row.get("Bib") is not None
+                                                       for row in protocol["SplitResults"]) else None)
+                    merge_protocol(tables, key, number, protocol, relay, schedule)
                 except ValueError as error:
                     errors.append(f"{number}: {error}")
                     continue
                 processed += 1
                 loaded_protocols[number] = protocol
         if 998 in loaded_protocols:
-            merge_standings_finish(tables, key, loaded_protocols[998], race.get("points", []))
+            merge_standings_points(tables, key, loaded_protocols[998], race.get("points", []))
         update_completion(tables, key, loaded_protocols, race, now, errors)
         processed_races += bool(processed)
         status = "Обработана"
@@ -484,7 +566,7 @@ def athlete_results(tables, query):
         return {}
     marks = defaultdict(list)
     for mark in tables["Отметки"].values():
-        if mark[3] not in (998, 999):
+        if mark[3] not in (998, 999) and (mark[3] != 1 or mark[5]):
             marks[mark[:3]].append(mark)
     matches = {}
     entrants = tables["Участники"] | tables["Команды эстафет"]

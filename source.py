@@ -82,6 +82,7 @@ class RaceLinks(HTMLParser):
                 if len(clocks) >= 2:
                     local, moscow = (int(h) * 60 + int(m) for h, m in (clocks[0], clocks[-1]))
                     self.race["utc_offset_minutes"] = (local - moscow + 720) % 1440 - 720 + 180
+                    self.race["scheduled_start"] = f"{local // 60:02d}:{local % 60:02d}:00"
 
 
 def _read_page(url):
