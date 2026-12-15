@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import URLError
@@ -255,6 +256,77 @@ def export_races(path, races, *, live=False, discovery_note=None):
         totals += f" {discovery_note}"
     summary[(None, None)] = (None, None, "Итого", totals)
     write_rows(path, tables)
+    partial = any(row[2] in ("Частично", "Ошибка") for row in summary.values())
+    return totals, partial
+
+
+def export_current_races(workbook):
+    return export_races(
+        workbook, source.discover_races(), live=True,
+        discovery_note="Обследована главная страница. Доступ к архиву не подтверждён.",
+    )
+
+
+def show_export_window(workbook):
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    window = tk.Tk()
+    window.title("Выгрузка результатов биатлона")
+    window.minsize(530, 200)
+    panel = ttk.Frame(window, padding=20)
+    panel.pack(fill="both", expand=True)
+    status = tk.StringVar(master=window, value="Загружаем гонки и протоколы…")
+    ttk.Label(panel, textvariable=status, wraplength=480, justify="left").pack(anchor="w")
+    progress = ttk.Progressbar(panel, mode="indeterminate")
+    progress.pack(fill="x", pady=12)
+    progress.start()
+    buttons = ttk.Frame(panel)
+    buttons.pack(fill="x", pady=(12, 0))
+
+    def open_workbook():
+        try:
+            os.startfile(workbook)
+        except OSError as error:
+            messagebox.showerror("Не удалось открыть книгу", str(error), parent=window)
+
+    open_button = ttk.Button(buttons, text="Открыть книгу", command=open_workbook, state="disabled")
+    open_button.pack(side="left")
+    close_button = ttk.Button(buttons, text="Закрыть", command=window.destroy, state="disabled")
+    close_button.pack(side="right")
+
+    def run_export():
+        try:
+            return export_current_races(workbook), None
+        except Exception as error:
+            return None, str(error) or type(error).__name__
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(run_export)
+
+        def close_when_done():
+            if result.done():
+                window.destroy()
+
+        def show_result():
+            if not result.done():
+                window.after(100, show_result)
+                return
+            progress.stop()
+            progress.pack_forget()
+            close_button.configure(state="normal")
+            report, error = result.result()
+            if error is not None:
+                status.set(f"Не удалось создать книгу.\n\n{error}")
+            else:
+                totals, partial = report
+                note = "\nПодробности ошибок — на листе «Сводка загрузки»." if partial else ""
+                status.set(f"Книга сохранена:\n{workbook}\n\n{totals}{note}")
+                open_button.configure(state="normal")
+
+        window.protocol("WM_DELETE_WINDOW", close_when_done)
+        window.after(0, show_result)
+        window.mainloop()
 
 
 def main():
@@ -266,11 +338,11 @@ def main():
     if args.manifest is None:
         application = Path(sys.executable if getattr(sys, "frozen", False) else __file__)
         workbook = application.resolve().with_name("biathlon-results.xlsx")
+        if getattr(sys, "frozen", False) and len(sys.argv) == 1 and sys.platform == "win32":
+            show_export_window(workbook)
+            return
         try:
-            export_races(
-                workbook, source.discover_races(), live=True,
-                discovery_note="Обследована главная страница. Доступ к архиву не подтверждён.",
-            )
+            export_current_races(workbook)
         except (OSError, ValueError) as error:
             parser.exit(1, f"Ошибка выгрузки: {error}\n")
         return
